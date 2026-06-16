@@ -1,0 +1,98 @@
+seed: 42
+device: auto
+
+data:
+  egs_dir: egs/vctk/4-16
+  train_split: tr
+  val_split: val
+  lr_json: lr.json
+  hr_json: hr.json
+  lr_sample_rate: 4000
+  hr_sample_rate: 16000
+  segment_seconds: 2.0
+  num_workers: 0
+
+# AERO spectral upsampling treats these as HR iSTFT parameters H/W.
+# The LR STFT parameters are derived as H/S and W/S.
+audio:
+  n_fft: 512
+  hop_length: 64
+  win_length: 512
+  center: false
+  drop_last_bin: true
+
+model:
+  name: aero_causal
+  base_channels: 48
+  growth: 2
+  depth: 4
+  input_dim: 256
+  strides: [4, 4, 2, 2]
+  dconv_comp: 4
+  dconv_depth: 2
+  dconv_lstm: 2
+  dconv_time_attn: 2
+  dconv_init: 0.001
+  norm_starts: 2
+  norm_groups: 4
+
+# AERO objective: MR-STFT reconstruction + MSD adversarial + feature matching.
+loss:
+  mrstft_weight: 1.0
+  mrstft:
+    fft_sizes: [512, 1024, 2048]
+    hop_sizes: [50, 120, 240]
+    win_lengths: [240, 600, 1200]
+    sc_factor: 0.5
+    log_mag_factor: 0.5
+    eps: 0.0000001
+  complex_weight: 0.0
+  waveform_weight: 0.0
+  adversarial:
+    enabled: true
+    features_loss_lambda: 100.0
+    only_features_loss: false
+    only_adversarial_loss: false
+
+discriminator:
+  name: msd_melgan
+  num_D: 3
+  n_layers: 4
+  downsampling_factor: 4
+  ndf: 16
+
+metrics:
+  fixed_eval:
+    enabled: true
+    speakers: [p299, p363]
+    examples_per_speaker: 10
+  lsd:
+    enabled: true
+    n_fft: 2048
+    hop_length: 512
+    win_length: 2048
+  visqol:
+    enabled: true
+    executable: visqol/bazel-bin/visqol
+    auto_chmod: true
+    copy_executable_to_tmp: true
+    similarity_to_quality_model: visqol/model/lattice_tcditugenmeetpackhref_ls2_nl60_lr12_bs2048_learn.005_ep2400_train1_7_raw.tflite
+    use_speech_mode: true
+    use_unscaled_speech_mos_mapping: false
+    # ViSQOL uses the fixed_eval HR/PR pairs.
+    timeout_seconds: 300
+
+train:
+  batch_size: 8
+  epochs: 70
+  eval_every_epochs: 5
+  learning_rate: 0.0003
+  discriminator_learning_rate: 0.0003
+  optimizer: adam
+  beta2: 0.999
+  checkpoint_dir: checkpoints_causal
+  auto_resume: true
+  resume_path:
+  progress_logs_per_epoch: 5
+  max_train_steps:
+  max_val_batches:

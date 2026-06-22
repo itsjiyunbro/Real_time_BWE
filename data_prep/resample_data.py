@@ -1,89 +1,249 @@
-# command line argument를 읽기 위해 사용합니다.
-import argparse
-# 폴더 생성과 경로 결합에 사용합니다.
-import os
-# speaker 폴더 단위 병렬 처리를 위해 Pool을 사용합니다.
-from multiprocessing import Pool
+from __future__ import annotations
 
-# wav resampling을 수행하기 위해 sox wrapper를 사용합니다.
+import argparse
+from multiprocessing import Pool
+from pathlib import Path
+from time import perf_counter
+
 import sox
 
 
-def resample_subdir(data_dir, data_subdir, out_dir, target_sr):
-    # 현재 resampling 중인 speaker 폴더 이름을 출력합니다.
-    print(f"resampling {data_subdir}")
-    # sox 변환기 객체를 생성합니다.
-    tfm = sox.Transformer()
-    # 출력 wav sample rate를 target_sr로 설정합니다.
-    tfm.set_output_format(rate=target_sr)
-    # speaker별 출력 폴더 경로입니다.
-    out_sub_dir = os.path.join(out_dir, data_subdir)
-    # speaker 출력 폴더가 없으면 생성합니다.
-    if not os.path.isdir(out_sub_dir):
-        # 필요한 speaker 출력 폴더를 만듭니다.
-        os.makedirs(out_sub_dir)
-    # 입력 speaker 폴더 안의 파일을 하나씩 처리합니다.
-    for file in os.listdir(os.path.join(data_dir, data_subdir)):
-        # 출력 wav 경로입니다.
-        out_path = os.path.join(out_sub_dir, file)
-        # 입력 wav 경로입니다.
-        in_path = os.path.join(data_dir, data_subdir, file)
-        # 이미 출력 파일이 있으면 중복 작업을 건너뜁니다.
-        if os.path.isfile(out_path):
-            # 이미 존재하는 파일임을 출력합니다.
-            print(f"{out_path} already exists.")
-        # wav가 아닌 파일은 처리하지 않습니다.
-        elif not file.lower().endswith(".wav"):
-            # 잘못된 파일 형식을 출력합니다.
-            print(f"{in_path}: invalid file type.")
-        # wav 파일이면 resampling을 수행합니다.
-        else:
-            # sox로 입력 파일을 target sample rate 출력 파일로 변환합니다.
-            success = tfm.build_file(input_filepath=in_path, output_filepath=out_path)
-            # 변환 성공 시 저장 메시지를 출력합니다.
-            if success:
-                # 저장 성공 메시지입니다.
-                print(f"Successfully saved {in_path} to {out_path}")
+TELEPHONE_SAMPLE_RATE = 8_000
+TELEPHONE_LOW_HZ = 300.0
+TELEPHONE_HIGH_HZ = 3_400.0
+TELEPHONE_TRANSITION_HZ = (100.0, 200.0)
+TELEPHONE_STOP_BAND_ATTENUATION_DB = 80.0
 
 
-def resample_data(data_dir, out_dir, target_sr):
-    # speaker 폴더 단위로 병렬 resampling을 수행합니다.
-    with Pool() as p:
-        # 각 speaker 폴더에 대해 resample_subdir 인자를 구성해 병렬 실행합니다.
-        p.starmap(
-            # worker가 실행할 함수입니다.
-            resample_subdir,
-            # speaker 폴더별 인자 목록입니다.
-            [(data_dir, data_subdir, out_dir, target_sr) for data_subdir in os.listdir(data_dir)],
+def _validate_bandpass(target_sr: int, low_hz: float, high_hz: float) -> None:
+    if target_sr <= 0:
+        raise ValueError(f"target_sr must be positive, got {target_sr}")
+    if not 0 < low_hz < high_hz:
+        raise ValueError(
+            f"Expected 0 < low_hz < high_hz, got low={low_hz}, high={high_hz}"
+        )
+    nyquist_hz = target_sr / 2
+    if high_hz >= nyquist_hz:
+        raise ValueError(
+            f"Band-pass upper edge must be below Nyquist ({nyquist_hz:g} Hz), "
+            f"got {high_hz:g} Hz"
         )
 
 
-def parse_args():
-    # resampling script의 command line option을 정의합니다.
-    parser = argparse.ArgumentParser(description="Resample data.")
-    # 원본 speaker 폴더들이 들어 있는 root 폴더입니다.
-    parser.add_argument("--data_dir", default="./wav48_silence_trimmed/", help="directory containing source files")
-    # resampling 결과를 저장할 root 폴더입니다.
-    parser.add_argument("--out_dir", default="./data_prep/VCTK48/24k", help="directory to write target files")
-    # 목표 sample rate입니다. 예: 4000, 16000
-    parser.add_argument("--target_sr", type=int, default=24000, help="target sample rate")
-    # parsing된 argument namespace를 반환합니다.
+def _build_transformer(target_sr: int, apply_telephone_bandpass: bool) -> sox.Transformer:
+    transformer = sox.Transformer()
+    if apply_telephone_bandpass:
+        _validate_bandpass(target_sr, TELEPHONE_LOW_HZ, TELEPHONE_HIGH_HZ)
+        # Restrict the source to the telephone passband before downsampling.
+        transformer.sinc(
+            filter_type="pass",
+            cutoff_freq=[TELEPHONE_LOW_HZ, TELEPHONE_HIGH_HZ],
+            stop_band_attenuation=TELEPHONE_STOP_BAND_ATTENUATION_DB,
+            transition_bw=list(TELEPHONE_TRANSITION_HZ),
+            phase_response=50,
+        )
+    # pysox applies the requested output-rate conversion after the explicit effects.
+    transformer.set_output_format(rate=target_sr)
+    return transformer
+
+
+def resample_subdir(
+    data_dir: str,
+    data_subdir: str,
+    out_dir: str,
+    target_sr: int,
+    apply_telephone_bandpass: bool,
+    overwrite: bool,
+) -> tuple[str, int, int]:
+    transformer = _build_transformer(target_sr, apply_telephone_bandpass)
+    input_subdir = Path(data_dir) / data_subdir
+    output_subdir = Path(out_dir) / data_subdir
+    output_subdir.mkdir(parents=True, exist_ok=True)
+
+    input_paths = sorted(
+        path
+        for path in input_subdir.iterdir()
+        if path.is_file() and path.suffix.lower() == ".wav"
+    )
+    converted = 0
+    skipped = 0
+    for input_path in input_paths:
+        output_path = output_subdir / input_path.name
+        if output_path.is_file() and not overwrite:
+            skipped += 1
+            continue
+        if output_path.is_file():
+            output_path.unlink()
+        transformer.build_file(
+            input_filepath=str(input_path),
+            output_filepath=str(output_path),
+        )
+        converted += 1
+    return data_subdir, converted, skipped
+
+
+def _run_resample_job(
+    job: tuple[str, str, str, int, bool, bool],
+) -> tuple[str, int, int]:
+    return resample_subdir(*job)
+
+
+def _format_duration(seconds: float) -> str:
+    if seconds == float("inf"):
+        return "unknown"
+    seconds = max(int(round(seconds)), 0)
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    if hours:
+        return f"{hours:d}h {minutes:02d}m {seconds:02d}s"
+    return f"{minutes:d}m {seconds:02d}s"
+
+
+def resample_data(
+    data_dir: str,
+    out_dir: str,
+    target_sr: int,
+    apply_telephone_bandpass: bool | None = None,
+    overwrite: bool = False,
+    workers: int | None = None,
+) -> None:
+    input_root = Path(data_dir)
+    if not input_root.is_dir():
+        raise FileNotFoundError(f"Input directory does not exist: {input_root}")
+
+    if apply_telephone_bandpass is None:
+        apply_telephone_bandpass = target_sr == TELEPHONE_SAMPLE_RATE
+    if apply_telephone_bandpass:
+        if target_sr != TELEPHONE_SAMPLE_RATE:
+            raise ValueError(
+                "The telephone band-pass preset is defined only for target_sr=8000, "
+                f"got target_sr={target_sr}"
+            )
+        _validate_bandpass(target_sr, TELEPHONE_LOW_HZ, TELEPHONE_HIGH_HZ)
+
+    subdirs = sorted(
+        path.name
+        for path in input_root.iterdir()
+        if path.is_dir() and not path.name.startswith(".")
+    )
+    if not subdirs:
+        raise ValueError(f"No speaker subdirectories found in {input_root}")
+
+    wav_counts = {
+        subdir: sum(
+            1
+            for path in (input_root / subdir).iterdir()
+            if path.is_file() and path.suffix.lower() == ".wav"
+        )
+        for subdir in subdirs
+    }
+    subdirs = [subdir for subdir in subdirs if wav_counts[subdir] > 0]
+    total_wavs = sum(wav_counts[subdir] for subdir in subdirs)
+    if total_wavs == 0:
+        raise ValueError(f"No wav files found under speaker subdirectories in {input_root}")
+
+    print(
+        "Telephone band-pass: "
+        + (
+            f"enabled ({TELEPHONE_LOW_HZ:g}-{TELEPHONE_HIGH_HZ:g} Hz)"
+            if apply_telephone_bandpass
+            else "disabled"
+        )
+    )
+    print(
+        f"Found {total_wavs:,} wav files in {len(subdirs):,} speaker directories. "
+        f"Overwrite: {'enabled' if overwrite else 'disabled'}"
+    )
+    jobs = [
+        (data_dir, subdir, out_dir, target_sr, apply_telephone_bandpass, overwrite)
+        for subdir in subdirs
+    ]
+    processed_wavs = 0
+    converted_wavs = 0
+    skipped_wavs = 0
+    started_at = perf_counter()
+    with Pool(processes=workers) as pool:
+        for completed_speakers, (subdir, converted, skipped) in enumerate(
+            pool.imap_unordered(_run_resample_job, jobs),
+            start=1,
+        ):
+            speaker_wavs = converted + skipped
+            processed_wavs += speaker_wavs
+            converted_wavs += converted
+            skipped_wavs += skipped
+            elapsed = perf_counter() - started_at
+            rate = processed_wavs / elapsed if elapsed > 0 else 0.0
+            remaining = total_wavs - processed_wavs
+            eta = remaining / rate if rate > 0 else float("inf")
+            progress = 100.0 * processed_wavs / total_wavs
+            print(
+                f"[{processed_wavs:,}/{total_wavs:,} | {progress:6.2f}%] "
+                f"speakers {completed_speakers}/{len(subdirs)} | {subdir} | "
+                f"converted={converted:,}, skipped={skipped:,} | "
+                f"{rate:.1f} files/s | ETA {_format_duration(eta)}",
+                flush=True,
+            )
+    elapsed = perf_counter() - started_at
+    print(
+        f"Completed {total_wavs:,} files in {_format_duration(elapsed)}: "
+        f"converted={converted_wavs:,}, skipped={skipped_wavs:,}."
+    )
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Resample a speaker-organized wav dataset. A 300-3400 Hz telephone "
+            "band-pass is enabled automatically when target_sr is 8000."
+        )
+    )
+    parser.add_argument(
+        "--data_dir",
+        default="./wav48_silence_trimmed/",
+        help="directory containing speaker subdirectories",
+    )
+    parser.add_argument(
+        "--out_dir",
+        default="./data_prep/VCTK48/8k",
+        help="directory in which to write resampled speaker subdirectories",
+    )
+    parser.add_argument("--target_sr", type=int, default=TELEPHONE_SAMPLE_RATE)
+    parser.add_argument(
+        "--disable_telephone_bandpass",
+        action="store_true",
+        help="disable the automatic 300-3400 Hz filter for an 8 kHz target",
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="replace existing output wav files instead of skipping them",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="number of worker processes (default: system multiprocessing default)",
+    )
     return parser.parse_args()
 
 
-def main():
-    # command line argument를 읽습니다.
+def main() -> None:
     args = parse_args()
-    # 실행 설정을 출력합니다.
+    apply_telephone_bandpass = (
+        args.target_sr == TELEPHONE_SAMPLE_RATE
+        and not args.disable_telephone_bandpass
+    )
     print(args)
+    resample_data(
+        args.data_dir,
+        args.out_dir,
+        args.target_sr,
+        apply_telephone_bandpass=apply_telephone_bandpass,
+        overwrite=args.overwrite,
+        workers=args.workers,
+    )
+    print(f"Done resampling to {args.target_sr} Hz.")
 
-    # 전체 dataset resampling을 수행합니다.
-    resample_data(args.data_dir, args.out_dir, args.target_sr)
-    # 완료 메시지를 출력합니다.
-    print(f"Done resampling to target rate {args.target_sr}.")
 
-
-# 이 파일을 직접 실행할 때만 main()을 호출합니다.
 if __name__ == "__main__":
-    # resampling entrypoint입니다.
     main()

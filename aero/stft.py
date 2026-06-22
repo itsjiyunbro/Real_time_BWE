@@ -48,7 +48,8 @@ def _window(win_length: int, device: torch.device) -> torch.Tensor:
     window = torch.hann_window(win_length, device=device)  # Build the Hann analysis/synthesis window.
     return window.clamp_min(1e-4)  # Keep center=False iSTFT stable at signal edges.
 
-
+## Generalization padding code especially for (n_fft > win_length) situation
+## Actually padding does not happen usually
 def _causal_window_padding(n_fft: int, win_length: int, center: bool) -> tuple[int, int]:
     if center:  # Centered STFT already pads the waveform internally.
         return 0, 0  # No extra padding is needed.
@@ -57,7 +58,9 @@ def _causal_window_padding(n_fft: int, win_length: int, center: bool) -> tuple[i
     right_pad = total_pad - left_pad  # Add tail zeros only after the clip has ended.
     return left_pad, right_pad  # Return explicit causal-safe waveform padding.
 
-
+## Correction code, when the segment length doesn't match
+# Situation1: (length - win_length) % hop_length has rest
+# Situation2: length < win_length
 def _tail_padding_for_full_frames(length: int, win_length: int, hop_length: int, center: bool) -> int:
     if center:  # Centered STFT can rely on PyTorch's built-in padding behavior.
         return 0  # Do not add manual tail padding.
@@ -68,7 +71,7 @@ def _tail_padding_for_full_frames(length: int, win_length: int, hop_length: int,
         return 0  # No tail padding is needed.
     return hop_length - remainder  # Add zeros only after the real waveform ends.
 
-
+## MAIN STFT
 def wav_to_complex(
     wav: torch.Tensor,
     n_fft: int,
@@ -130,7 +133,7 @@ def wav_to_channels(
         channels = channels[..., :-1, :]  # Drop the last frequency bin.
     return channels  # Return [2, F, T] or [B, 2, F, T].
 
-
+## MAIN iSTFT
 def channels_to_wav(
     channels: torch.Tensor,
     length: int,

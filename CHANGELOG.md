@@ -1,5 +1,53 @@
 # Changelog
 
+## Unreleased
+
+## v2.1.0 - 2026-06-19
+
+- Replaced each E2/E3 DConv `LSTM + LocalState` pair with one residual causal Mamba block.
+- Added configurable Mamba `d_state`, `d_conv`, and expansion settings with defaults 16, 4, and 2.
+- Added fixed-size incremental Mamba state handling for frame-by-frame streaming.
+- Added `verify_mamba.py` for structure, parameter, causality, full/stream, state-size, and gradient checks.
+- Calibrated Mamba full/stream validation for the small numerical difference between fused CUDA and recurrent step kernels while keeping a stricter future-leakage threshold.
+- Added 10 reconstruction-only pretraining epochs followed by a 5-epoch adversarial/feature-matching ramp.
+- Kept the legacy LSTM/LocalState model path available for archived configurations.
+- Isolated Mamba checkpoints under `checkpoints_causal_8_16_tel_lowband_mamba/` and results under `results/v2.1.0/`.
+- Set the full training target to 125 epochs.
+- Added a pre-training architecture audit that requires Mamba parameters and rejects any remaining LSTM/LocalState parameters when Mamba is configured.
+- Rejected unknown model config keys instead of silently ignoring them.
+- No valid trained v2.1.0 Mamba checkpoint exists yet.
+
+## v2.0.1 - 2026-06-19
+
+- Added config-driven LR polarity correction shared by training, validation, and inference.
+- Replaced the high-only bypass mask with a two-sided generation mask that preserves 300-3200 Hz.
+- Added a composite objective target that uses the aligned LR baseline in the preserved band and HR elsewhere.
+- Applied the composite target consistently to reconstruction, MSD real examples, and feature matching.
+- Kept HR-based LSD and ViSQOL evaluation while adding composite-target LSD and target wav artifacts.
+- Added high-band energy and feature-matching-share diagnostics.
+- Completed 125 epochs with the causal LSTM + LocalState sequence blocks; Mamba was not used.
+- Archived checkpoints under `checkpoints_causal_8_16_tel_lowband_aligned_legacy/` and results under `results/v2.0.1/`.
+- Relabeled artifacts previously and incorrectly recorded as v2.2.0/Mamba-aligned.
+
+## v2.0.0 - 2026-06-19
+
+- Added a residual low-band bypass for the 8-16 kHz telephone-band task.
+- Added an explicit residual generator output mode that restores input scale without adding the LR spectral mean.
+- Preserved the upsampled LR spectrum through 3.2 kHz, used a raised-cosine transition from 3.2-4.0 kHz, and applied the full generator residual above 4.0 kHz.
+- Added a shared HR-grid baseline path used consistently by datasets, training, validation, inference, and causal verification.
+- Isolated bypass checkpoints under `checkpoints_causal_8_16_tel_lowband/` and kept checkpoints without bypass metadata in legacy full-spectrum mode.
+- Added `verify_low_band_bypass.py` for STFT alignment, identity, mask, low-band invariance, and gradient checks.
+- Changed runtime version loading to read `VERSION` so result paths and checkpoint metadata cannot drift from the declared framework version.
+- Changed training data loading to expand each wav into fixed 2-second segments with 2-second stride and padded final segments.
+- Changed validation and fixed evaluation to use complete wav files with `batch_size=1`.
+
+## v1.1.0 - 2026-06-19
+
+- Changed the default speech bandwidth-extension task from 4-16 kHz to telephone-band 8-16 kHz.
+- Added reproducible 8 kHz/16 kHz metadata under `egs/vctk/8-16`.
+- Added 300-3,400 Hz telephone-band filtering to 8 kHz data preparation.
+- Isolated new checkpoints under `checkpoints_causal_8_16_tel/` and results under `results/v1.1.0/`.
+
 ## v1.0.2 - 2026-06-15
 
 - Added automatic training resume from `checkpoint_dir/last.pt`.
@@ -8,10 +56,10 @@
 - Stored `global_step` and `best_val` in newly saved checkpoints for more reliable resume behavior.
 
 ## v1.0.1 - 2026-06-14
-
-- Changed all timestamped logs to KST format: `[YYYY-MM-DD HH:MM:SS] - ...`.
+.......ㄷㄷㄴㄷㄷㄷㄷㄴㄷㄷ
+- Changed all timestamped logs to KST format: `[YYYY-MM-DD HH:MM:ㄷㄷㄴㄷㄴㄷS - ...`.
 - Added automatic `results/vX/history.json` training history logging.
-- Replaced fixed 10-step train logs with five progress logs per train epoch.
+- Replaced fixed 10-step train logs with five progress logs per tㄷrain epoch.
 - Added matching five-step progress logs during validation epochs.
 
 ## v1.0.0 - 2026-06-14
@@ -24,7 +72,7 @@
 - Added `verify_frame_by_frame.py` to compare `model(full_lr_spec)` against `model.forward_stream(full_lr_spec)`.
 - Added `verify_future_leakage.py` to confirm that changing future input frames does not change past output frames.
 - Changed the default causal training checkpoint directory to `checkpoints_causal/` to avoid mixing with old non-causal checkpoints.
-- Documented that MSD is a training discriminator and does not need to be causal for causal generator inference.
+- Documented that MSD is a training discri ㅐminator and does not need to be causal for causal generator inference.
 
 ## v0.2.9 - 2026-06-12
 

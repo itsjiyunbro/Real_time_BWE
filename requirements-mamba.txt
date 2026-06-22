@@ -1,0 +1,2 @@
+protobuf>=6.30.2,<7
+mamba-ssm==2.3.2.post1

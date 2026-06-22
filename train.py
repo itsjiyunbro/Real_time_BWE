@@ -12,6 +12,7 @@ from typing import Any
 import torch
 from torch.utils.data import DataLoader, Subset
 
+from aero.bypass import compose_low_band_bypass, compose_low_band_target
 from aero.dataset import BWEDataset
 from aero.discriminators import (
     build_discriminator,
@@ -21,9 +22,9 @@ from aero.discriminators import (
     set_requires_grad,
 )
 from aero.losses import compute_bwe_loss
-from aero.metrics import log_spectral_distance, run_visqol_batch, save_eval_triplets
-from aero.model import build_model
-from aero.stft import spectral_upsampling_configs
+from aero.metrics import high_band_energy_ratio, log_spectral_distance, run_visqol_batch, save_eval_triplets
+from aero.model import CausalLSTMBlock, CausalMambaBlock, LocalState, build_model
+from aero.stft import channels_to_wav, spectral_upsampling_configs
 from aero.utils import (
     copy_to_versioned_results,
     current_time,
@@ -41,6 +42,67 @@ from aero.utils import (
 DEFAULT_PROGRESS_LOGS_PER_EPOCH = 5
 
 
+def audit_sequence_architecture(model: torch.nn.Module, model_config: dict) -> dict[str, int | str]:
+    """Fail before training when the instantiated sequence blocks do not match the config."""
+    configured = str(model_config.get("dconv_sequence_model", "legacy"))
+    named_parameters = list(model.named_parameters())
+
+    def parameter_stats(path_fragment: str) -> tuple[int, int]:
+        matches = [parameter for name, parameter in named_parameters if path_fragment in name]
+        return len(matches), sum(parameter.numel() for parameter in matches)
+
+    mamba_parameter_tensors, mamba_parameters = parameter_stats(".mamba.")
+    lstm_parameter_tensors, lstm_parameters = parameter_stats(".lstm.")
+    local_parameter_tensors, local_parameters = parameter_stats(".local.")
+    mamba_blocks = sum(isinstance(module, CausalMambaBlock) for module in model.modules())
+    lstm_blocks = sum(isinstance(module, CausalLSTMBlock) for module in model.modules())
+    local_blocks = sum(isinstance(module, LocalState) for module in model.modules())
+
+    audit: dict[str, int | str] = {
+        "configured_sequence_model": configured,
+        "mamba_blocks": mamba_blocks,
+        "lstm_blocks": lstm_blocks,
+        "localstate_blocks": local_blocks,
+        "mamba_parameter_tensors": mamba_parameter_tensors,
+        "mamba_parameters": mamba_parameters,
+        "lstm_parameter_tensors": lstm_parameter_tensors,
+        "lstm_parameters": lstm_parameters,
+        "localstate_parameter_tensors": local_parameter_tensors,
+        "localstate_parameters": local_parameters,
+    }
+
+    if configured == "mamba":
+        expected_mamba_blocks = (
+            int(model_config.get("depth", 4))
+            - int(model_config.get("dconv_sequence_starts", 2))
+        ) * int(model_config.get("dconv_depth", 2))
+        audit["expected_mamba_blocks"] = expected_mamba_blocks
+        failures = []
+        if mamba_blocks != expected_mamba_blocks:
+            failures.append(f"Mamba blocks={mamba_blocks}, expected={expected_mamba_blocks}")
+        if mamba_parameters <= 0:
+            failures.append("Mamba parameter count is zero")
+        if lstm_blocks or lstm_parameters:
+            failures.append(f"legacy LSTM remains: blocks={lstm_blocks}, parameters={lstm_parameters}")
+        if local_blocks or local_parameters:
+            failures.append(f"legacy LocalState remains: blocks={local_blocks}, parameters={local_parameters}")
+        if failures:
+            raise RuntimeError(
+                "Sequence architecture audit failed for model.dconv_sequence_model='mamba': "
+                + "; ".join(failures)
+            )
+    elif configured == "legacy":
+        if mamba_blocks or mamba_parameters:
+            raise RuntimeError(
+                "Sequence architecture audit failed for model.dconv_sequence_model='legacy': "
+                f"unexpected Mamba blocks={mamba_blocks}, parameters={mamba_parameters}"
+            )
+    else:
+        raise ValueError(f"Unsupported model.dconv_sequence_model={configured!r}")
+
+    return audit
+
+
 LOG_FIELDS = [
     "epoch",
     "global_step",
@@ -55,6 +117,9 @@ LOG_FIELDS = [
     "train_adv_g",
     "train_feature_matching",
     "train_feature_matching_weighted",
+    "train_feature_matching_share",
+    "train_pred_high_band_energy_ratio",
+    "train_target_high_band_energy_ratio",
     "train_disc_total",
     "train_disc_real",
     "train_disc_fake",
@@ -66,8 +131,12 @@ LOG_FIELDS = [
     "val_complex_l1",
     "val_waveform_l1",
     "val_lsd",
+    "val_lsd_composite",
+    "val_pred_high_band_energy_ratio",
+    "val_target_high_band_energy_ratio",
     "val_fixed_eval_examples",
     "val_fixed_eval_lsd",
+    "val_fixed_eval_lsd_composite",
     "val_visqol",
     "val_visqol_status",
 ]
@@ -171,8 +240,12 @@ def format_eval_summary(epoch: int, metrics: dict[str, float | str]) -> str:
         parts.append(f"Total_loss {float(metrics['total']):.5f}")
     if "lsd" in metrics and isinstance(metrics["lsd"], (int, float)):
         parts.append(f"LSD {float(metrics['lsd']):.5f}")
+    if "lsd_composite" in metrics and isinstance(metrics["lsd_composite"], (int, float)):
+        parts.append(f"Composite_LSD {float(metrics['lsd_composite']):.5f}")
     if "fixed_eval_lsd" in metrics and isinstance(metrics["fixed_eval_lsd"], (int, float)):
         parts.append(f"Fixed_LSD {float(metrics['fixed_eval_lsd']):.5f}")
+    if "fixed_eval_lsd_composite" in metrics and isinstance(metrics["fixed_eval_lsd_composite"], (int, float)):
+        parts.append(f"Fixed_Composite_LSD {float(metrics['fixed_eval_lsd_composite']):.5f}")
     if "visqol" in metrics and isinstance(metrics["visqol"], (int, float)):
         parts.append(f"ViSQOL {float(metrics['visqol']):.5f}")
     return " | ".join(parts)
@@ -201,6 +274,14 @@ def parse_args() -> argparse.Namespace:
 def make_dataset(config: dict, split: str) -> BWEDataset:
     data_cfg = config["data"]
     split_name = data_cfg["train_split"] if split == "train" else data_cfg["val_split"]
+    if split == "train":
+        segment_seconds = data_cfg.get("train_segment_seconds", data_cfg.get("segment_seconds"))
+        stride_seconds = data_cfg.get("train_stride_seconds", segment_seconds)
+        pad_last = bool(data_cfg.get("train_pad_last", True))
+    else:
+        segment_seconds = data_cfg.get("val_segment_seconds")
+        stride_seconds = data_cfg.get("val_stride_seconds")
+        pad_last = bool(data_cfg.get("val_pad_last", False))
     return BWEDataset(
         egs_dir=data_cfg["egs_dir"],
         split=split_name,
@@ -208,8 +289,11 @@ def make_dataset(config: dict, split: str) -> BWEDataset:
         hr_json=data_cfg["hr_json"],
         lr_sample_rate=data_cfg["lr_sample_rate"],
         hr_sample_rate=data_cfg["hr_sample_rate"],
-        segment_seconds=data_cfg["segment_seconds"],
+        segment_seconds=segment_seconds,
+        stride_seconds=stride_seconds,
+        pad_last=pad_last,
         audio_config=config["audio"],
+        low_band_bypass_config=config.get("low_band_bypass"),
     )
 
 
@@ -254,7 +338,9 @@ def select_fixed_eval_indices(dataset: BWEDataset, speakers: list[str], examples
 
 def write_fixed_eval_manifest(path: Path, rows: list[dict[str, object]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)  # Ensure the eval directory exists.
-    fieldnames = ["index", "speaker", "key", "lsd", "lr_wav", "hr_wav", "pr_wav"]  # Stable manifest schema.
+    fieldnames = [
+        "index", "speaker", "key", "lsd", "lsd_composite", "lr_wav", "hr_wav", "target_wav", "pr_wav"
+    ]
     with path.open("w", newline="", encoding="utf-8") as f:  # Rewrite manifest for this epoch.
         writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")  # Build CSV writer.
         writer.writeheader()  # Write column names.
@@ -288,7 +374,10 @@ def append_epoch_log(path: Path, row: dict[str, object]) -> None:
 
 
 def format_metric_line(prefix: str, metrics: dict[str, float]) -> str:
-    keys = ["total", "mrstft", "mrstft_sc", "mrstft_log_mag", "complex_l1", "waveform_l1", "lsd", "fixed_eval_lsd", "visqol"]
+    keys = [
+        "total", "mrstft", "mrstft_sc", "mrstft_log_mag", "complex_l1", "waveform_l1",
+        "lsd", "lsd_composite", "fixed_eval_lsd", "fixed_eval_lsd_composite", "visqol",
+    ]
     parts = [prefix]
     for key in keys:
         if key in metrics and metrics[key] is not None and math.isfinite(float(metrics[key])):
@@ -328,11 +417,43 @@ def load_training_checkpoint(
     discriminator: torch.nn.Module | None,
     discriminator_optimizer: torch.optim.Optimizer | None,
     device: torch.device,
+    config: dict,
     train_batches_per_epoch: int,
     best_path: Path,
     history: HistoryLogger,
 ) -> tuple[int, int, float, float]:
     checkpoint = torch.load(path, map_location=device)
+    checkpoint_config = checkpoint.get("config", {})
+    checkpoint_bypass = checkpoint_config.get("low_band_bypass", {"enabled": False})
+    current_bypass = config.get("low_band_bypass", {"enabled": False})
+    if checkpoint_bypass != current_bypass:
+        raise ValueError(
+            "Cannot resume across incompatible low-band bypass modes. "
+            f"checkpoint={checkpoint_bypass}, current={current_bypass}"
+        )
+    checkpoint_model = checkpoint_config.get("model", {})
+    current_model = config.get("model", {})
+    checkpoint_sequence_model = checkpoint_model.get("dconv_sequence_model", "legacy")
+    current_sequence_model = current_model.get("dconv_sequence_model", "legacy")
+    if checkpoint_sequence_model != current_sequence_model:
+        raise ValueError(
+            "Cannot resume across incompatible DConv sequence models. "
+            f"checkpoint={checkpoint_sequence_model}, current={current_sequence_model}"
+        )
+    if current_sequence_model == "mamba":
+        mamba_keys = (
+            "dconv_sequence_starts",
+            "mamba_d_state",
+            "mamba_d_conv",
+            "mamba_expand",
+        )
+        mismatches = {
+            key: (checkpoint_model.get(key), current_model.get(key))
+            for key in mamba_keys
+            if checkpoint_model.get(key) != current_model.get(key)
+        }
+        if mismatches:
+            raise ValueError(f"Cannot resume across incompatible Mamba settings: {mismatches}")
     model.load_state_dict(checkpoint["model_state_dict"])
     if "optimizer_state_dict" in checkpoint:
         optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
@@ -372,22 +493,74 @@ def adversarial_enabled(config: dict) -> bool:
     return bool(adv_cfg.get("enabled", False))  # Use explicit opt-in.
 
 
+def adversarial_scale(config: dict, epoch: int) -> float:
+    """Return the epoch-dependent GAN/feature-matching scale after reconstruction pretraining."""
+    adv_cfg = config.get("loss", {}).get("adversarial", {})
+    if not adv_cfg.get("enabled", False):
+        return 0.0
+    pretrain_epochs = int(adv_cfg.get("pretrain_epochs", 0))
+    ramp_epochs = int(adv_cfg.get("ramp_epochs", 0))
+    if pretrain_epochs < 0 or ramp_epochs < 0:
+        raise ValueError("adversarial pretrain_epochs and ramp_epochs must be non-negative")
+    if epoch <= pretrain_epochs:
+        return 0.0
+    if ramp_epochs == 0:
+        return 1.0
+    return min(1.0, (epoch - pretrain_epochs) / ramp_epochs)
+
+
+def make_objective_targets(
+    hr_spec: torch.Tensor,
+    hr_wav: torch.Tensor,
+    lr_bypass_spec: torch.Tensor | None,
+    output_audio_config: dict,
+    config: dict,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    target_spec = compose_low_band_target(
+        hr_spec,
+        lr_bypass_spec,
+        audio_config=config["audio"],
+        hr_sample_rate=int(config["data"]["hr_sample_rate"]),
+        bypass_config=config.get("low_band_bypass"),
+    )
+    if target_spec is hr_spec:
+        return target_spec, hr_wav
+    target_wav = channels_to_wav(
+        target_spec,
+        length=hr_wav.shape[-1],
+        **output_audio_config,
+    )
+    return target_spec, target_wav
+
+
 def update_with_adversarial_loss(
     model: torch.nn.Module,
     discriminator: torch.nn.Module | None,
     optimizer: torch.optim.Optimizer,
     discriminator_optimizer: torch.optim.Optimizer | None,
     lr_spec: torch.Tensor,
+    lr_bypass_spec: torch.Tensor | None,
     hr_spec: torch.Tensor,
     hr_wav: torch.Tensor,
     audio_config: dict,
     config: dict,
+    epoch: int,
 ) -> dict[str, float]:
-    pred_spec = model(lr_spec)  # Predict normalized HR spectrogram.
+    network_output = model(lr_spec)  # Predict a full spectrum or a high-band residual.
+    pred_spec = compose_low_band_bypass(
+        network_output,
+        lr_bypass_spec,
+        audio_config=config["audio"],
+        hr_sample_rate=int(config["data"]["hr_sample_rate"]),
+        bypass_config=config.get("low_band_bypass"),
+    )
+    target_spec, target_wav = make_objective_targets(
+        hr_spec, hr_wav, lr_bypass_spec, audio_config, config
+    )
     recon_loss, loss_info, pred_wav = compute_bwe_loss(
         pred_spec,
-        hr_spec,
-        hr_wav,
+        target_spec,
+        target_wav,
         audio_config=audio_config,
         loss_config=config.get("loss", {}),
         return_pred_wav=True,
@@ -396,20 +569,28 @@ def update_with_adversarial_loss(
     generator_loss = recon_loss  # Start from reconstruction objective.
 
     adv_cfg = config.get("loss", {}).get("adversarial", {})  # Read adversarial settings.
-    if discriminator is not None and discriminator_optimizer is not None and adv_cfg.get("enabled", False):
+    schedule_scale = adversarial_scale(config, epoch)
+    loss_info["adversarial_scale"] = schedule_scale
+    if (
+        discriminator is not None
+        and discriminator_optimizer is not None
+        and adv_cfg.get("enabled", False)
+        and schedule_scale > 0
+    ):
         discriminator.train()  # Keep discriminator in train mode.
         set_requires_grad(discriminator, True)  # Enable discriminator gradients for D step.
         discriminator_optimizer.zero_grad(set_to_none=True)  # Clear stale D gradients.
-        real_outputs = discriminator(hr_wav)  # Score real HR waveform.
+        real_outputs = discriminator(target_wav)  # Score the aligned objective target waveform.
         fake_outputs = discriminator(pred_wav.detach())  # Score detached generated waveform.
         disc_loss, disc_info = discriminator_hinge_loss(real_outputs, fake_outputs)  # Compute D hinge loss.
-        disc_loss.backward()  # Backpropagate only through discriminator.
+        weighted_disc_loss = schedule_scale * disc_loss
+        weighted_disc_loss.backward()  # Ramp discriminator updates in with the generator GAN terms.
         discriminator_optimizer.step()  # Update discriminator parameters.
 
         set_requires_grad(discriminator, False)  # Freeze D parameters for G step.
         fake_outputs_for_g = discriminator(pred_wav)  # Re-score fake waveform with current D.
         with torch.no_grad():  # Real features are targets for feature matching.
-            real_outputs_for_g = discriminator(hr_wav)  # Compute detached real features.
+            real_outputs_for_g = discriminator(target_wav)  # Compute detached real features.
         adv_g = generator_hinge_loss(fake_outputs_for_g)  # Compute summed generator hinge loss.
         feature_loss = feature_matching_loss(
             real_outputs_for_g,
@@ -417,26 +598,43 @@ def update_with_adversarial_loss(
             n_layers=int(config.get("discriminator", {}).get("n_layers", 4)),
             num_D=int(config.get("discriminator", {}).get("num_D", 3)),
         )
-        feature_weight = float(adv_cfg.get("features_loss_lambda", 100.0))  # Apply official feature lambda.
-        weighted_feature_loss = feature_weight * feature_loss  # Scale feature matching term.
+        target_feature_weight = float(adv_cfg.get("features_loss_lambda", 100.0))
+        feature_weight = schedule_scale * target_feature_weight
+        weighted_adv_g = schedule_scale * adv_g
+        weighted_feature_loss = feature_weight * feature_loss  # Ramp feature matching in after pretraining.
         if adv_cfg.get("only_features_loss", False):  # Optional ablation mode.
             generator_loss = weighted_feature_loss  # Train only with feature matching.
         elif adv_cfg.get("only_adversarial_loss", False):  # Optional ablation mode.
-            generator_loss = adv_g  # Train only with adversarial loss.
+            generator_loss = weighted_adv_g  # Train only with scheduled adversarial loss.
         else:
-            generator_loss = recon_loss + adv_g + weighted_feature_loss  # Combine official generator terms.
+            generator_loss = recon_loss + weighted_adv_g + weighted_feature_loss
 
         loss_info.update(disc_info)  # Log discriminator terms.
+        loss_info["disc_total_weighted"] = float(weighted_disc_loss.detach().cpu())
         loss_info["adv_g"] = float(adv_g.detach().cpu())  # Log generator hinge term.
+        loss_info["adv_g_weighted"] = float(weighted_adv_g.detach().cpu())
         loss_info["feature_matching"] = float(feature_loss.detach().cpu())  # Log unweighted feature loss.
         loss_info["feature_matching_weighted"] = float(weighted_feature_loss.detach().cpu())  # Log weighted feature loss.
-        loss_info["features_loss_lambda"] = feature_weight  # Log feature loss lambda.
+        loss_info["feature_matching_share"] = float(
+            (weighted_feature_loss.detach().abs() / generator_loss.detach().abs().clamp_min(1e-12)).cpu()
+        )
+        loss_info["features_loss_lambda"] = target_feature_weight
+        loss_info["features_loss_lambda_effective"] = feature_weight
         set_requires_grad(discriminator, True)  # Restore D gradients for the next batch.
 
     optimizer.zero_grad(set_to_none=True)  # Clear generator gradients.
     generator_loss.backward()  # Backpropagate through generator objective.
     optimizer.step()  # Update generator parameters.
     loss_info["total"] = float(generator_loss.detach().cpu())  # Log final generator objective.
+    with torch.no_grad():
+        cutoff_hz = float((config.get("low_band_bypass") or {}).get("generate_above_hz", 4000.0))
+        sample_rate = int(config["data"]["hr_sample_rate"])
+        loss_info["pred_high_band_energy_ratio"] = float(
+            high_band_energy_ratio(pred_wav, sample_rate, cutoff_hz).cpu()
+        )
+        loss_info["target_high_band_energy_ratio"] = float(
+            high_band_energy_ratio(target_wav, sample_rate, cutoff_hz).cpu()
+        )
     return loss_info  # Return scalar metrics for accumulation.
 
 
@@ -453,6 +651,7 @@ def run_validation(
     model.eval()
     loss_totals: dict[str, float] = {}
     lsd_values: list[float] = []
+    composite_lsd_values: list[float] = []
     batches = 0
     max_batches = config["train"].get("max_val_batches")
     metrics_cfg = config.get("metrics", {})
@@ -470,19 +669,40 @@ def run_validation(
     with torch.no_grad():
         for batch_idx, batch in enumerate(loader, start=1):
             lr_spec = batch["lr_spec"].to(device)
+            lr_bypass_spec = batch.get("lr_bypass_spec")
+            if lr_bypass_spec is not None:
+                lr_bypass_spec = lr_bypass_spec.to(device)
             hr_spec = batch["hr_spec"].to(device)
             hr_wav = batch["hr_wav"].to(device)
 
-            pred_spec = model(lr_spec)
+            network_output = model(lr_spec)
+            pred_spec = compose_low_band_bypass(
+                network_output,
+                lr_bypass_spec,
+                audio_config=config["audio"],
+                hr_sample_rate=int(config["data"]["hr_sample_rate"]),
+                bypass_config=config.get("low_band_bypass"),
+            )
+            target_spec, target_wav = make_objective_targets(
+                hr_spec, hr_wav, lr_bypass_spec, output_audio_config, config
+            )
             loss, loss_info, pred_wav = compute_bwe_loss(
                 pred_spec,
-                hr_spec,
-                hr_wav,
+                target_spec,
+                target_wav,
                 audio_config=output_audio_config,
                 loss_config=config.get("loss", {}),
                 return_pred_wav=True,
             )
             add_metrics(loss_totals, loss_info)
+            cutoff_hz = float((config.get("low_band_bypass") or {}).get("generate_above_hz", 4000.0))
+            sample_rate = int(config["data"]["hr_sample_rate"])
+            loss_totals["pred_high_band_energy_ratio"] = loss_totals.get("pred_high_band_energy_ratio", 0.0) + float(
+                high_band_energy_ratio(pred_wav, sample_rate, cutoff_hz).cpu()
+            )
+            loss_totals["target_high_band_energy_ratio"] = loss_totals.get("target_high_band_energy_ratio", 0.0) + float(
+                high_band_energy_ratio(target_wav, sample_rate, cutoff_hz).cpu()
+            )
             batches += 1
 
             if lsd_cfg.get("enabled", True):
@@ -494,11 +714,20 @@ def run_validation(
                     win_length=int(lsd_cfg.get("win_length", 2048)),
                 )
                 lsd_values.append(float(lsd.detach().cpu()))
+                composite_lsd = log_spectral_distance(
+                    pred_wav,
+                    target_wav,
+                    n_fft=int(lsd_cfg.get("n_fft", 2048)),
+                    hop_length=int(lsd_cfg.get("hop_length", 512)),
+                    win_length=int(lsd_cfg.get("win_length", 2048)),
+                )
+                composite_lsd_values.append(float(composite_lsd.detach().cpu()))
 
             if batches in eval_targets:
                 running_metrics: dict[str, float | str] = average_metrics(loss_totals, batches)
                 if lsd_values:
                     running_metrics["lsd"] = sum(lsd_values) / len(lsd_values)
+                    running_metrics["lsd_composite"] = sum(composite_lsd_values) / len(composite_lsd_values)
                 total_loss = float(running_metrics.get("total", loss_info["total"]))
                 log_progress(history, "Eval", epoch, batches, eval_total_batches, eval_started_at, total_loss, running_metrics)
 
@@ -509,26 +738,42 @@ def run_validation(
     metrics["batches"] = float(batches)
     if lsd_values:
         metrics["lsd"] = sum(lsd_values) / len(lsd_values)
+        metrics["lsd_composite"] = sum(composite_lsd_values) / len(composite_lsd_values)
     if fixed_loader is not None:
         fixed_pairs: list[tuple[Path, Path]] = []  # Store fixed HR/PR pairs for ViSQOL.
         fixed_lsd_values: list[float] = []  # Track LSD on the fixed listening set.
+        fixed_composite_lsd_values: list[float] = []
         fixed_count = 0  # Count fixed examples saved for this epoch.
         with torch.no_grad():
             for batch in fixed_loader:  # Run the same fixed p299/p363 samples each eval epoch.
                 lr_spec = batch["lr_spec"].to(device)  # Move LR spectrogram to device.
+                lr_bypass_spec = batch.get("lr_bypass_spec")
+                if lr_bypass_spec is not None:
+                    lr_bypass_spec = lr_bypass_spec.to(device)
                 hr_spec = batch["hr_spec"].to(device)  # Move HR spectrogram to device.
                 hr_wav = batch["hr_wav"].to(device)  # Move HR wav to device.
                 lr_wav = batch["lr_wav"]  # Keep LR wav on CPU for writing.
-                pred_spec = model(lr_spec)  # Predict HR spectrogram.
+                network_output = model(lr_spec)  # Predict a full spectrum or high-band residual.
+                pred_spec = compose_low_band_bypass(
+                    network_output,
+                    lr_bypass_spec,
+                    audio_config=config["audio"],
+                    hr_sample_rate=int(config["data"]["hr_sample_rate"]),
+                    bypass_config=config.get("low_band_bypass"),
+                )
+                target_spec, target_wav = make_objective_targets(
+                    hr_spec, hr_wav, lr_bypass_spec, output_audio_config, config
+                )
                 _loss, _loss_info, pred_wav = compute_bwe_loss(
                     pred_spec,
-                    hr_spec,
-                    hr_wav,
+                    target_spec,
+                    target_wav,
                     audio_config=output_audio_config,
                     loss_config=config.get("loss", {}),
                     return_pred_wav=True,
                 )
                 batch_lsd_values: list[float] | None = []  # Store per-sample fixed LSD.
+                batch_composite_lsd_values: list[float] | None = []
                 if lsd_cfg.get("enabled", True):
                     for sample_idx in range(pred_wav.shape[0]):  # Compute LSD per fixed sample.
                         sample_lsd = log_spectral_distance(
@@ -541,8 +786,19 @@ def run_validation(
                         value = float(sample_lsd.detach().cpu())  # Convert tensor metric to float.
                         batch_lsd_values.append(value)  # Keep batch-local LSD for manifest.
                         fixed_lsd_values.append(value)  # Keep global fixed set LSD.
+                        sample_composite_lsd = log_spectral_distance(
+                            pred_wav[sample_idx],
+                            target_wav[sample_idx],
+                            n_fft=int(lsd_cfg.get("n_fft", 2048)),
+                            hop_length=int(lsd_cfg.get("hop_length", 512)),
+                            win_length=int(lsd_cfg.get("win_length", 2048)),
+                        )
+                        composite_value = float(sample_composite_lsd.detach().cpu())
+                        batch_composite_lsd_values.append(composite_value)
+                        fixed_composite_lsd_values.append(composite_value)
                 else:
                     batch_lsd_values = None  # Leave fixed manifest LSD blank when disabled.
+                    batch_composite_lsd_values = None
 
                 pairs, rows, fixed_count = save_eval_triplets(
                     eval_dir / "fixed_eval_wavs",
@@ -554,6 +810,8 @@ def run_validation(
                     hr_sample_rate=int(config["data"]["hr_sample_rate"]),
                     start_index=fixed_count,
                     lsd_values=batch_lsd_values,
+                    target_wavs=target_wav,
+                    composite_lsd_values=batch_composite_lsd_values,
                 )
                 fixed_pairs.extend(pairs)  # Add pairs for one ViSQOL batch run.
                 fixed_rows.extend(rows)  # Add rows for fixed_eval_metrics.csv.
@@ -562,6 +820,9 @@ def run_validation(
         metrics["fixed_eval_examples"] = float(fixed_count)  # Log fixed set size.
         if fixed_lsd_values:
             metrics["fixed_eval_lsd"] = sum(fixed_lsd_values) / len(fixed_lsd_values)  # Log fixed mean LSD.
+            metrics["fixed_eval_lsd_composite"] = (
+                sum(fixed_composite_lsd_values) / len(fixed_composite_lsd_values)
+            )
     else:
         fixed_pairs = []  # No fixed set means no ViSQOL pairs.
 
@@ -616,8 +877,8 @@ def main() -> None:
 
     train_set = make_dataset(config, "train")
     val_set = make_dataset(config, "val")
-    log_event(history, f"Train pairs: {len(train_set)}", train_pairs=len(train_set))
-    log_event(history, f"Val pairs: {len(val_set)}", val_pairs=len(val_set))
+    log_event(history, f"Train samples: {len(train_set)}", train_samples=len(train_set))
+    log_event(history, f"Val files: {len(val_set)}", val_files=len(val_set))
 
     train_loader = DataLoader(
         train_set,
@@ -628,7 +889,7 @@ def main() -> None:
     )
     val_loader = DataLoader(
         val_set,
-        batch_size=config["train"]["batch_size"],
+        batch_size=1,
         shuffle=False,
         num_workers=config["data"]["num_workers"],
         pin_memory=device.type == "cuda",
@@ -641,7 +902,7 @@ def main() -> None:
         fixed_indices = select_fixed_eval_indices(val_set, fixed_speakers, fixed_per_speaker)  # Select stable items.
         fixed_eval_loader = DataLoader(
             Subset(val_set, fixed_indices),
-            batch_size=config["train"]["batch_size"],
+            batch_size=1,
             shuffle=False,
             num_workers=config["data"]["num_workers"],
             pin_memory=device.type == "cuda",
@@ -654,7 +915,20 @@ def main() -> None:
             fixed_eval_preview=fixed_keys[:3],
         )
 
-    model = build_model(config["model"]).to(device)
+    model = build_model(config["model"])
+    sequence_audit = audit_sequence_architecture(model, config["model"])
+    log_event(
+        history,
+        "Sequence architecture audit passed | "
+        f"configured={sequence_audit['configured_sequence_model']} | "
+        f"Mamba blocks={sequence_audit['mamba_blocks']} params={sequence_audit['mamba_parameters']} | "
+        f"LSTM blocks={sequence_audit['lstm_blocks']} params={sequence_audit['lstm_parameters']} | "
+        f"LocalState blocks={sequence_audit['localstate_blocks']} "
+        f"params={sequence_audit['localstate_parameters']}",
+        phase="ArchitectureAudit",
+        architecture_audit=sequence_audit,
+    )
+    model = model.to(device)
     use_adversarial = adversarial_enabled(config)  # Decide whether to build MSD.
     discriminator = build_discriminator(config.get("discriminator", {})).to(device) if use_adversarial else None
     if discriminator is not None:  # Report adversarial training mode.
@@ -693,6 +967,7 @@ def main() -> None:
             discriminator,
             discriminator_optimizer,
             device,
+            config,
             len(train_loader),
             ckpt_dir / "best.pt",
             history,
@@ -709,6 +984,14 @@ def main() -> None:
 
     for epoch in range(start_epoch, epochs + 1):
         model.train()
+        epoch_adversarial_scale = adversarial_scale(config, epoch)
+        log_event(
+            history,
+            f"Loss schedule | Epoch {epoch} | adversarial_scale={epoch_adversarial_scale:.4f}",
+            phase="Schedule",
+            epoch=epoch,
+            adversarial_scale=epoch_adversarial_scale,
+        )
         train_totals: dict[str, float] = {}
         train_batches = 0
         max_steps = config["train"].get("max_train_steps")
@@ -721,6 +1004,9 @@ def main() -> None:
         for batch_idx, batch in enumerate(train_loader, start=1):
             global_step += 1
             lr_spec = batch["lr_spec"].to(device)
+            lr_bypass_spec = batch.get("lr_bypass_spec")
+            if lr_bypass_spec is not None:
+                lr_bypass_spec = lr_bypass_spec.to(device)
             hr_spec = batch["hr_spec"].to(device)
             hr_wav = batch["hr_wav"].to(device)
 
@@ -730,10 +1016,12 @@ def main() -> None:
                 optimizer,
                 discriminator_optimizer,
                 lr_spec,
+                lr_bypass_spec,
                 hr_spec,
                 hr_wav,
                 hr_audio_config,
                 config,
+                epoch,
             )
 
             add_metrics(train_totals, loss_info)

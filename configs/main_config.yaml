@@ -2,14 +2,22 @@ seed: 42
 device: auto
 
 data:
-  egs_dir: egs/vctk/4-16
+  egs_dir: egs/vctk/8-16
   train_split: tr
   val_split: val
   lr_json: lr.json
   hr_json: hr.json
-  lr_sample_rate: 4000
+  lr_sample_rate: 8000
   hr_sample_rate: 16000
+  # Training follows AERO-style segmentation: segment=2s, stride=2s, pad final segment.
   segment_seconds: 2.0
+  train_segment_seconds: 2.0
+  train_stride_seconds: 2.0
+  train_pad_last: true
+  # Validation/test use complete files, so keep segment/stride unset.
+  val_segment_seconds:
+  val_stride_seconds:
+  val_pad_last: false
   num_workers: 0
 
 # AERO spectral upsampling treats these as HR iSTFT parameters H/W.
@@ -21,8 +29,22 @@ audio:
   center: false
   drop_last_bin: true
 
+# Correct the known telephone-filter polarity mismatch, preserve its reliable
+# 300-3200 Hz band, and generate only the unreliable edge/high bands.
+low_band_bypass:
+  enabled: true
+  mode: residual
+  input_polarity: -1.0
+  target_mode: composite
+  generate_below_hz: 200
+  preserve_from_hz: 300
+  preserve_to_hz: 3200
+  generate_above_hz: 4000
+  transition: raised_cosine
+
 model:
   name: aero_causal
+  output_mode: residual
   base_channels: 48
   growth: 2
   depth: 4
@@ -30,6 +52,13 @@ model:
   strides: [4, 4, 2, 2]
   dconv_comp: 4
   dconv_depth: 2
+  # v2.1.0 replaces each E2/E3 LSTM+LocalState pair with one causal Mamba block.
+  dconv_sequence_model: mamba
+  dconv_sequence_starts: 2
+  mamba_d_state: 16
+  mamba_d_conv: 4
+  mamba_expand: 2
+  # Legacy thresholds remain available for archived v2.0.0 configs/checkpoints.
   dconv_lstm: 2
   dconv_time_attn: 2
   dconv_init: 0.001
@@ -50,6 +79,9 @@ loss:
   waveform_weight: 0.0
   adversarial:
     enabled: true
+    # Stabilize the new Mamba generator before discriminator/feature matching updates.
+    pretrain_epochs: 10
+    ramp_epochs: 5
     features_loss_lambda: 100.0
     only_features_loss: false
     only_adversarial_loss: false
@@ -72,7 +104,7 @@ metrics:
     hop_length: 512
     win_length: 2048
   visqol:
-    enabled: true
+    enabled: false
     executable: visqol/bazel-bin/visqol
     auto_chmod: true
     copy_executable_to_tmp: true
@@ -84,13 +116,13 @@ metrics:
 
 train:
   batch_size: 8
-  epochs: 70
-  eval_every_epochs: 5
+  epochs: 125
+  eval_every_epochs: 10
   learning_rate: 0.0003
   discriminator_learning_rate: 0.0003
   optimizer: adam
   beta2: 0.999
-  checkpoint_dir: checkpoints_causal
+  checkpoint_dir: checkpoints_causal_8_16_tel_lowband_mamba
   auto_resume: true
   resume_path:
   progress_logs_per_epoch: 5

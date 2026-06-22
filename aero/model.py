@@ -212,6 +212,52 @@ class CausalLSTMBlock(nn.Module):
         return x + y, next_state  # Return residual output and updated hidden state.
 
 
+class CausalMambaBlock(nn.Module):
+    """Residual causal Mamba block with explicit incremental state handling."""
+
+    def __init__(self, channels: int, d_state: int, d_conv: int, expand: int) -> None:
+        super().__init__()
+        try:
+            from mamba_ssm import Mamba
+        except ImportError as exc:
+            raise RuntimeError(
+                "Mamba layers require the optional 'mamba-ssm' package. "
+                "Install it in the CUDA training environment with "
+                "`pip install mamba-ssm --no-build-isolation`."
+            ) from exc
+        self.norm = nn.RMSNorm(channels)
+        self.mamba = Mamba(d_model=channels, d_state=d_state, d_conv=d_conv, expand=expand)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = self.norm(x.transpose(1, 2))  # Convert [B,C,T] to the Mamba [B,T,C] layout.
+        y = self.mamba(y)  # Run the full causal sequence with the fused training path.
+        return x + y.transpose(1, 2)  # Restore [B,C,T] and keep a residual path.
+
+    def forward_step(
+        self,
+        x: torch.Tensor,
+        state: dict[str, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        if x.shape[-1] != 1:
+            raise ValueError(f"Expected one time frame, got {x.shape[-1]}")
+        y = self.norm(x.transpose(1, 2))  # Convert [B,C,1] to [B,1,C].
+        if state is None:
+            if not hasattr(self.mamba, "allocate_inference_cache"):
+                raise RuntimeError("Installed mamba-ssm does not expose allocate_inference_cache().")
+            conv_state, ssm_state = self.mamba.allocate_inference_cache(
+                batch_size=y.shape[0],
+                max_seqlen=1,
+            )
+        else:
+            conv_state = state["conv_state"]
+            ssm_state = state["ssm_state"]
+        if not hasattr(self.mamba, "step"):
+            raise RuntimeError("Installed mamba-ssm does not expose the incremental step() API.")
+        y, conv_state, ssm_state = self.mamba.step(y, conv_state, ssm_state)
+        out = x + y.transpose(1, 2)
+        return out, {"conv_state": conv_state, "ssm_state": ssm_state}
+
+
 class LocalState(nn.Module):
     """LocalState attention with an explicit future-frame mask."""
 
@@ -300,15 +346,34 @@ class LocalState(nn.Module):
 class DConvSubLayer(nn.Module):
     """One compressed residual DConv sublayer."""
 
-    def __init__(self, channels: int, hidden: int, freq_dim: int, dilation: int, use_lstm: bool, use_attn: bool, init: float) -> None:
+    def __init__(
+        self,
+        channels: int,
+        hidden: int,
+        freq_dim: int,
+        dilation: int,
+        use_lstm: bool,
+        use_attn: bool,
+        use_mamba: bool,
+        mamba_d_state: int,
+        mamba_d_conv: int,
+        mamba_expand: int,
+        init: float,
+    ) -> None:
         super().__init__()  # Initialize the module.
+        if use_mamba and (use_lstm or use_attn):
+            raise ValueError("A DConv sublayer cannot enable Mamba together with LSTM or LocalState.")
         self.hidden = hidden  # Store hidden width for reshape.
         self.freq_dim = freq_dim  # Store expected frequency width.
+        self.use_mamba = use_mamba
         self.conv1 = CausalConv1d(channels, hidden, kernel_size=3, dilation=dilation)  # Compress with past-only dilation.
         self.norm1 = FrameNorm1d(hidden)  # Normalize compressed features per time frame.
         self.snake = Snake(freq_dim, dims=4, axis="frequency")  # Apply frequency-wise Snake.
-        self.lstm = CausalLSTMBlock(hidden) if use_lstm else nn.Identity()  # Add optional causal LSTM.
-        self.local = LocalState(hidden) if use_attn else nn.Identity()  # Add optional causal LocalState.
+        if use_mamba:
+            self.mamba = CausalMambaBlock(hidden, mamba_d_state, mamba_d_conv, mamba_expand)
+        else:
+            self.lstm = CausalLSTMBlock(hidden) if use_lstm else nn.Identity()  # Add optional causal LSTM.
+            self.local = LocalState(hidden) if use_attn else nn.Identity()  # Add optional causal LocalState.
         self.conv2 = nn.Conv1d(hidden, channels * 2, kernel_size=1)  # Expand for GLU.
         self.norm2 = FrameNorm1d(channels * 2)  # Normalize GLU input per time frame.
         self.scale = LayerScale(channels, init=init, dims=3)  # Scale residual update.
@@ -322,8 +387,11 @@ class DConvSubLayer(nn.Module):
         y = y.permute(0, 2, 3, 1).contiguous()  # Move frequency to the last axis.
         y = self.snake(y)  # Apply frequency-wise Snake.
         y = y.permute(0, 3, 1, 2).reshape(batch * freq, self.hidden, y.shape[2])  # Flatten again.
-        y = self.lstm(y)  # Run optional recurrent block.
-        y = self.local(y)  # Run optional attention block.
+        if self.use_mamba:
+            y = self.mamba(y)  # Replace the LSTM and unbounded LocalState pair with one Mamba block.
+        else:
+            y = self.lstm(y)  # Run optional recurrent block.
+            y = self.local(y)  # Run optional attention block.
         y = F.glu(self.norm2(self.conv2(y)), dim=1)  # Gate back to original width.
         return x + self.scale(y)  # Add scaled residual.
 
@@ -339,29 +407,59 @@ class DConvSubLayer(nn.Module):
         y = y.permute(0, 2, 3, 1).contiguous()  # Move frequency to the last axis.
         y = self.snake(y)  # Apply frequency-wise Snake.
         y = y.permute(0, 3, 1, 2).reshape(batch * freq, self.hidden, y.shape[2])  # Flatten again.
-        if isinstance(self.lstm, CausalLSTMBlock):  # Optional LSTM needs recurrent state.
-            y, lstm_state = self.lstm.forward_step(y, state.get("lstm"))  # Run one recurrent step.
-        else:  # Some layers do not use LSTM.
-            y = self.lstm(y)  # Keep identity behavior.
-            lstm_state = None  # Store no LSTM state.
-        if isinstance(self.local, LocalState):  # Optional LocalState needs attention memory.
-            y, local_state = self.local.forward_step(y, state.get("local"))  # Run one attention step.
-        else:  # Some layers do not use attention.
-            y = self.local(y)  # Keep identity behavior.
-            local_state = None  # Store no attention state.
+        if self.use_mamba:
+            y, mamba_state = self.mamba.forward_step(y, state.get("mamba"))
+            sequence_state = {"mamba": mamba_state}
+        else:
+            if isinstance(self.lstm, CausalLSTMBlock):  # Optional LSTM needs recurrent state.
+                y, lstm_state = self.lstm.forward_step(y, state.get("lstm"))  # Run one recurrent step.
+            else:  # Some layers do not use LSTM.
+                y = self.lstm(y)  # Keep identity behavior.
+                lstm_state = None  # Store no LSTM state.
+            if isinstance(self.local, LocalState):  # Optional LocalState needs attention memory.
+                y, local_state = self.local.forward_step(y, state.get("local"))  # Run one attention step.
+            else:  # Some layers do not use attention.
+                y = self.local(y)  # Keep identity behavior.
+                local_state = None  # Store no attention state.
+            sequence_state = {"lstm": lstm_state, "local": local_state}
         y = F.glu(self.norm2(self.conv2(y)), dim=1)  # Gate back to original width.
         out = x + self.scale(y)  # Add scaled residual.
-        return out, {"conv1": conv_state, "lstm": lstm_state, "local": local_state}  # Return output and buffers.
+        return out, {"conv1": conv_state, **sequence_state}  # Return output and sequence state.
 
 
 class DConv(nn.Module):
     """Compressed residual branch stack over time for each frequency bin."""
 
-    def __init__(self, channels: int, freq_dim: int, comp: int, depth: int, use_lstm: bool, use_attn: bool, init: float) -> None:
+    def __init__(
+        self,
+        channels: int,
+        freq_dim: int,
+        comp: int,
+        depth: int,
+        use_lstm: bool,
+        use_attn: bool,
+        use_mamba: bool,
+        mamba_d_state: int,
+        mamba_d_conv: int,
+        mamba_expand: int,
+        init: float,
+    ) -> None:
         super().__init__()  # Initialize the module.
         hidden = channels // comp  # Compute compressed width.
         self.layers = nn.ModuleList(  # Store dilated residual layers.
-            DConvSubLayer(channels, hidden, freq_dim, dilation=2**idx, use_lstm=use_lstm, use_attn=use_attn, init=init)
+            DConvSubLayer(
+                channels,
+                hidden,
+                freq_dim,
+                dilation=2**idx,
+                use_lstm=use_lstm,
+                use_attn=use_attn,
+                use_mamba=use_mamba,
+                mamba_d_state=mamba_d_state,
+                mamba_d_conv=mamba_d_conv,
+                mamba_expand=mamba_expand,
+                init=init,
+            )
             for idx in range(depth)
         )
 
@@ -402,6 +500,11 @@ class EncLayer(nn.Module):
         dconv_depth: int,
         dconv_lstm: int,
         dconv_time_attn: int,
+        dconv_sequence_model: str,
+        dconv_sequence_starts: int,
+        mamba_d_state: int,
+        mamba_d_conv: int,
+        mamba_expand: int,
         dconv_init: float,
     ) -> None:
         super().__init__()  # Initialize the module.
@@ -413,7 +516,22 @@ class EncLayer(nn.Module):
         self.norm = _frame_norm2d(out_channels, norm_enabled, norm_groups)  # Apply optional frame norm.
         self.act = nn.GELU()  # Apply GELU.
         output_dim = input_dim // stride  # Compute output frequency width.
-        self.dconv = DConv(out_channels, output_dim, dconv_comp, dconv_depth, index >= dconv_lstm, index >= dconv_time_attn, dconv_init)  # Apply DConv.
+        use_mamba = dconv_sequence_model == "mamba" and index >= dconv_sequence_starts
+        use_lstm = dconv_sequence_model == "legacy" and index >= dconv_lstm
+        use_attn = dconv_sequence_model == "legacy" and index >= dconv_time_attn
+        self.dconv = DConv(
+            out_channels,
+            output_dim,
+            dconv_comp,
+            dconv_depth,
+            use_lstm,
+            use_attn,
+            use_mamba,
+            mamba_d_state,
+            mamba_d_conv,
+            mamba_expand,
+            dconv_init,
+        )  # Apply the selected temporal sequence block inside DConv.
         self.rewrite = CausalConv2d(out_channels, out_channels * 2, kernel_size=3)  # Rewrite encoder output causally.
         self.rewrite_norm = _frame_norm2d(out_channels * 2, norm_enabled, norm_groups)  # Normalize rewrite output.
 
@@ -473,7 +591,7 @@ class DecLayer(nn.Module):
 
 
 class Aero(nn.Module):
-    """Causal AERO generator following the official 4-16, 512/64 structure."""
+    """Causal AERO generator using the configured spectral upsampling task."""
 
     def __init__(
         self,
@@ -486,12 +604,34 @@ class Aero(nn.Module):
         dconv_depth: int = 2,
         dconv_lstm: int = 2,
         dconv_time_attn: int = 2,
+        dconv_sequence_model: str = "legacy",
+        dconv_sequence_starts: int | None = None,
+        mamba_d_state: int = 16,
+        mamba_d_conv: int = 4,
+        mamba_expand: int = 2,
         dconv_init: float = 1e-3,
         norm_starts: int = 2,
         norm_groups: int = 4,
-        **_: object,
+        output_mode: str = "full",
     ) -> None:
         super().__init__()  # Initialize the module.
+        if output_mode not in {"full", "residual"}:
+            raise ValueError(f"output_mode must be 'full' or 'residual', got {output_mode!r}")
+        if dconv_sequence_model not in {"legacy", "mamba"}:
+            raise ValueError(
+                "dconv_sequence_model must be 'legacy' or 'mamba', "
+                f"got {dconv_sequence_model!r}"
+            )
+        if dconv_sequence_starts is None:
+            dconv_sequence_starts = dconv_lstm
+        if not 0 <= dconv_sequence_starts <= depth:
+            raise ValueError(
+                f"dconv_sequence_starts must be between 0 and depth={depth}, "
+                f"got {dconv_sequence_starts}"
+            )
+        if min(mamba_d_state, mamba_d_conv, mamba_expand) <= 0:
+            raise ValueError("Mamba d_state, d_conv, and expand values must be positive.")
+        self.output_mode = output_mode
         strides = strides or [4, 4, 2, 2]  # Use official frequency strides.
         channels = [base_channels * (growth**idx) for idx in range(depth)]  # Build channel schedule.
         dims = [input_dim]  # Track frequency dimensions before encoders.
@@ -515,6 +655,11 @@ class Aero(nn.Module):
                     dconv_depth,
                     dconv_lstm,
                     dconv_time_attn,
+                    dconv_sequence_model,
+                    dconv_sequence_starts,
+                    mamba_d_state,
+                    mamba_d_conv,
+                    mamba_expand,
                     dconv_init,
                 )
             )
@@ -546,35 +691,54 @@ class Aero(nn.Module):
         x = torch.zeros_like(x)  # Official decoder starts from zeros plus skips.
         for decoder in self.decoders:  # Run decoder stack.
             x = decoder(x, skips.pop())  # Decode with matching skip.
+        if self.output_mode == "residual":
+            return x * scale  # Residuals are zero-centered and must not inherit the LR mean.
         return x * scale + mean  # De-normalize direct spectrogram prediction.
+
+    def forward_stream_step(
+        self,
+        frame: torch.Tensor,
+        state: dict[str, list[object]] | None = None,
+    ) -> tuple[torch.Tensor, dict[str, list[object]]]:
+        """Process one spectrogram frame and return reusable fixed-size streaming state."""
+        if frame.shape[-1] != 1:
+            raise ValueError(f"Expected one time frame, got {frame.shape[-1]}")
+        state = state or {}
+        encoder_states = state.get("encoders") or [None] * len(self.encoders)
+        decoder_states = state.get("decoders") or [None] * len(self.decoders)
+        if len(encoder_states) != len(self.encoders) or len(decoder_states) != len(self.decoders):
+            raise ValueError("Streaming state does not match the model encoder/decoder depth.")
+
+        mean = frame.mean(dim=(1, 2), keepdim=True)  # Compute current-frame mean only.
+        scale = frame.std(dim=(1, 2), keepdim=True) + 1e-5  # Compute current-frame scale only.
+        frame = (frame - mean) / scale  # Normalize the current frame.
+        skips = []  # Store current-frame U-Net skips.
+        next_encoder_states = []  # Store updated encoder buffers.
+        for idx, encoder in enumerate(self.encoders):  # Run encoder stack one frame.
+            frame, enc_state = encoder.forward_step(frame, encoder_states[idx])  # Encode current frame.
+            if idx == 0:  # Add frequency embedding after E0.
+                indexes = torch.arange(frame.shape[2], device=frame.device)  # Build frequency indexes.
+                emb = self.freq_emb(indexes).transpose(0, 1)[None, :, :, None]  # Shape embedding for [B,C,F,1].
+                frame = frame + emb  # Add learned frequency embedding.
+            skips.append(frame)  # Save current-frame skip.
+            next_encoder_states.append(enc_state)  # Save updated encoder state.
+        frame = torch.zeros_like(frame)  # Official decoder starts from zeros plus skips.
+        next_decoder_states = []  # Store updated decoder buffers.
+        for idx, decoder in enumerate(self.decoders):  # Run decoder stack one frame.
+            frame, dec_state = decoder.forward_step(frame, skips.pop(), decoder_states[idx])  # Decode current frame.
+            next_decoder_states.append(dec_state)  # Save updated decoder state.
+        if self.output_mode == "residual":
+            output = frame * scale  # Keep streamed residuals zero-centered.
+        else:
+            output = frame * scale + mean  # De-normalize the current output frame.
+        return output, {"encoders": next_encoder_states, "decoders": next_decoder_states}
 
     def forward_stream(self, x: torch.Tensor) -> torch.Tensor:
         outputs = []  # Store one predicted frame at a time.
-        encoder_states = [None] * len(self.encoders)  # Keep causal buffers for each encoder.
-        decoder_states = [None] * len(self.decoders)  # Keep causal buffers for each decoder.
+        state = None
         for frame_idx in range(x.shape[-1]):  # Process the clip strictly left to right.
-            frame = x[..., frame_idx : frame_idx + 1]  # Take one input frame.
-            mean = frame.mean(dim=(1, 2), keepdim=True)  # Compute current-frame mean only.
-            scale = frame.std(dim=(1, 2), keepdim=True) + 1e-5  # Compute current-frame scale only.
-            frame = (frame - mean) / scale  # Normalize the current frame.
-            skips = []  # Store current-frame U-Net skips.
-            next_encoder_states = []  # Store updated encoder buffers.
-            for idx, encoder in enumerate(self.encoders):  # Run encoder stack one frame.
-                frame, enc_state = encoder.forward_step(frame, encoder_states[idx])  # Encode current frame.
-                if idx == 0:  # Add frequency embedding after E0.
-                    indexes = torch.arange(frame.shape[2], device=frame.device)  # Build frequency indexes.
-                    emb = self.freq_emb(indexes).transpose(0, 1)[None, :, :, None]  # Shape embedding for [B,C,F,1].
-                    frame = frame + emb  # Add learned frequency embedding.
-                skips.append(frame)  # Save current-frame skip.
-                next_encoder_states.append(enc_state)  # Save updated encoder state.
-            encoder_states = next_encoder_states  # Reuse encoder buffers on the next frame.
-            frame = torch.zeros_like(frame)  # Official decoder starts from zeros plus skips.
-            next_decoder_states = []  # Store updated decoder buffers.
-            for idx, decoder in enumerate(self.decoders):  # Run decoder stack one frame.
-                frame, dec_state = decoder.forward_step(frame, skips.pop(), decoder_states[idx])  # Decode current frame.
-                next_decoder_states.append(dec_state)  # Save updated decoder state.
-            decoder_states = next_decoder_states  # Reuse decoder buffers on the next frame.
-            outputs.append(frame * scale + mean)  # De-normalize and store current prediction.
+            output, state = self.forward_stream_step(x[..., frame_idx : frame_idx + 1], state)
+            outputs.append(output)
         return torch.cat(outputs, dim=-1)  # Rebuild [B, 2, F, T] from streamed frames.
 
 

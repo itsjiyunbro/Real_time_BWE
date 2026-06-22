@@ -1,4 +1,7 @@
 """Small, readable AERO-style bandwidth extension framework."""
 
-# Store the current codebase version.
-__version__ = "1.0.2"
+from pathlib import Path
+
+
+# Keep runtime result/checkpoint metadata synchronized with the project VERSION.
+__version__ = (Path(__file__).resolve().parents[1] / "VERSION").read_text(encoding="utf-8").strip()

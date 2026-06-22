@@ -1,25 +1,43 @@
+# Local datasets and generated metadata inputs
 data/
 datasets/
-checkpoints/
-checkpoints_causal/
+data_prep/VCTK48/
+
+# Training artifacts
+checkpoints*/
 results/
+outputs/
 samples/
 backups/
+tmp/
+wandb/
 
-*.wav
-*.flac
-*.mp3
+# Third-party/local-only assets
+visqol/
+reference/
+
+# Model and audio binaries
 *.pt
 *.pth
 *.ckpt
 *.th
+*.onnx
+*.wav
+*.flac
+*.mp3
+
+# Generated reports and caches
+benchmark.csv
+benchmark.json
 *.log
-
 __pycache__/
-*.pyc
+*.py[cod]
 .ipynb_checkpoints/
-wandb/
-outputs/
 
+# Google Drive and local assistant state
 .tmp.drivedownload/
 .tmp.driveupload/
+.agents/
+.claude/
+.codex/
+* (1).*

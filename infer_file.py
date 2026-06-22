@@ -15,6 +15,8 @@ import torch
 # sample rate 변환에 사용합니다.
 import torchaudio
 
+from aero.bypass import apply_input_polarity, compose_low_band_bypass, make_low_band_baseline
+
 # 추론에 사용할 mini-AERO 모델입니다.
 from aero.model import build_model
 # spectrogram 변환과 waveform 복원 helper입니다.
@@ -41,7 +43,7 @@ def parse_args() -> argparse.Namespace:
         help="Output directory. Legacy wav paths are accepted; files are saved with standard sample names.",
     )
     # optional high-resolution reference 경로입니다.
-    parser.add_argument("--hr", help="Optional high-resolution reference wav. If omitted, tries 4k -> 16k.")
+    parser.add_argument("--hr", help="Optional high-resolution reference wav. If omitted, infers it from configured rates.")
     # parsing된 argument namespace를 반환합니다.
     return parser.parse_args()
 
@@ -94,7 +96,7 @@ def infer_hr_path(input_path: Path, lr_sample_rate: int, hr_sample_rate: int) ->
     for idx, part in enumerate(parts):
         # 4k 폴더를 찾으면 같은 위치를 16k로 바꿔봅니다.
         if part == lr_token:
-            # data_prep/VCTK48/4k/... -> data_prep/VCTK48/16k/... 후보입니다.
+            # 예: data_prep/VCTK48/8k/... -> data_prep/VCTK48/16k/... 후보입니다.
             candidate = Path(*parts[:idx], hr_token, *parts[idx + 1 :])
             # 후보 파일이 실제로 있으면 HR reference로 사용합니다.
             if candidate.is_file():
@@ -150,6 +152,8 @@ def main() -> None:
     config["audio"] = checkpoint_config.get("audio", config["audio"])
     # 학습 때 사용한 model config를 복원합니다.
     config["model"] = checkpoint_config.get("model", config["model"])
+    # A checkpoint without bypass metadata is a legacy full-spectrum model.
+    config["low_band_bypass"] = checkpoint_config.get("low_band_bypass", {"enabled": False})
     # 학습 때 사용한 low-resolution sample rate를 복원합니다.
     config["data"]["lr_sample_rate"] = checkpoint_config.get("data", config["data"]).get(
         "lr_sample_rate", config["data"]["lr_sample_rate"]
@@ -185,6 +189,7 @@ def main() -> None:
         hr_sample_rate=hr_sr,
     )
     # ISTFT 출력 길이를 고정하기 위해 upsample된 길이를 저장합니다.
+    wav = apply_input_polarity(wav, config.get("low_band_bypass"))
     length = int(round(wav.numel() * hr_sr / lr_sr))
 
     # 추론 중에는 gradient가 필요 없습니다.
@@ -192,7 +197,22 @@ def main() -> None:
         # upsample된 LR waveform을 real/imag spectrogram channel로 바꿉니다.
         lr_spec = wav_to_channels(wav.to(device), **lr_audio_config).unsqueeze(0)
         # 모델이 predicted HR spectrogram을 생성합니다.
-        pred_spec = model(lr_spec)
+        baseline_spec = None
+        if config.get("low_band_bypass", {}).get("enabled", False):
+            baseline_spec = make_low_band_baseline(
+                wav.to(device),
+                lr_sample_rate=lr_sr,
+                hr_sample_rate=hr_sr,
+                hr_audio_config=hr_audio_config,
+            ).unsqueeze(0)
+        network_output = model(lr_spec)
+        pred_spec = compose_low_band_bypass(
+            network_output,
+            baseline_spec,
+            audio_config=config["audio"],
+            hr_sample_rate=hr_sr,
+            bypass_config=config.get("low_band_bypass"),
+        )
         # predicted spectrogram을 waveform으로 복원합니다.
         pred_wav = channels_to_wav(pred_spec, length=length, **hr_audio_config).squeeze(0)
         # wav 저장 전 amplitude를 [-1, 1] 범위로 제한하고 CPU로 옮깁니다.
@@ -203,7 +223,7 @@ def main() -> None:
     # 파일 이름 prefix는 입력 wav stem을 사용합니다.
     sample_id = input_path.stem
 
-    # 사용자가 --hr을 주면 그것을 쓰고, 아니면 4k 경로에서 16k 경로를 추론합니다.
+    # 사용자가 --hr을 주면 그것을 쓰고, 아니면 설정된 LR 경로에서 HR 경로를 추론합니다.
     hr_path = Path(args.hr) if args.hr else infer_hr_path(input_path, lr_sr, hr_sr)
     # HR reference waveform을 담을 변수입니다.
     hr_wav = None

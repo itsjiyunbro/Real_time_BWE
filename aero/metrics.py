@@ -54,6 +54,20 @@ def log_spectral_distance(
     return per_frame.mean()
 
 
+def high_band_energy_ratio(
+    wav: torch.Tensor,
+    sample_rate: int,
+    cutoff_hz: float,
+    eps: float = 1e-12,
+) -> torch.Tensor:
+    """Return the fraction of waveform spectral energy at or above cutoff_hz."""
+    spectrum = torch.fft.rfft(wav, dim=-1)
+    frequencies = torch.fft.rfftfreq(wav.shape[-1], d=1.0 / sample_rate).to(wav.device)
+    energy = spectrum.abs().square()
+    high_energy = energy[..., frequencies >= cutoff_hz].sum(dim=-1)
+    return (high_energy / energy.sum(dim=-1).clamp_min(eps)).mean()
+
+
 def _safe_stem(key: str, index: int) -> str:
     stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", key).strip("_.")
     return stem or f"sample_{index:04d}"
@@ -102,13 +116,17 @@ def save_eval_triplets(
     hr_sample_rate: int,
     start_index: int,
     lsd_values: list[float] | None = None,
+    target_wavs: torch.Tensor | None = None,
+    composite_lsd_values: list[float] | None = None,
 ) -> tuple[list[tuple[Path, Path]], list[dict[str, object]], int]:
-    """Save fixed LR/HR/PR wav triplets and return HR/PR ViSQOL pairs."""
+    """Save fixed LR/HR/target/PR wavs and return HR/PR ViSQOL pairs."""
     output_dir = Path(output_dir)  # Normalize output path.
     output_dir.mkdir(parents=True, exist_ok=True)  # Create fixed-eval directory.
     lr_wavs = lr_wavs.detach().cpu()  # Move LR audio to CPU for writing.
     reference_wavs = reference_wavs.detach().cpu()  # Move HR audio to CPU for writing.
     degraded_wavs = degraded_wavs.detach().cpu()  # Move predicted audio to CPU for writing.
+    if target_wavs is not None:
+        target_wavs = target_wavs.detach().cpu()
 
     pairs: list[tuple[Path, Path]] = []  # Store HR/PR pairs for ViSQOL.
     rows: list[dict[str, object]] = []  # Store manifest rows for inspection.
@@ -120,9 +138,12 @@ def save_eval_triplets(
         stem = _safe_stem(f"{speaker}_{utterance}", count)  # Build filesystem-safe stem.
         lr_path = output_dir / f"{count:04d}_{stem}_lr.wav"  # LR listening file path.
         reference_path = output_dir / f"{count:04d}_{stem}_hr.wav"  # HR reference file path.
+        target_path = output_dir / f"{count:04d}_{stem}_target.wav"  # Composite objective target path.
         degraded_path = output_dir / f"{count:04d}_{stem}_pr.wav"  # Predicted file path.
-        sf.write(lr_path, lr_wavs[batch_index].numpy(), lr_sample_rate)  # Write LR wav at 4 kHz.
+        sf.write(lr_path, lr_wavs[batch_index].numpy(), lr_sample_rate)  # Write LR wav at its configured rate.
         sf.write(reference_path, reference_wavs[batch_index].numpy(), hr_sample_rate)  # Write HR wav.
+        if target_wavs is not None:
+            sf.write(target_path, target_wavs[batch_index].numpy(), hr_sample_rate)
         sf.write(degraded_path, degraded_wavs[batch_index].numpy(), hr_sample_rate)  # Write prediction.
         pairs.append((reference_path, degraded_path))  # Use HR/PR for ViSQOL.
         rows.append(  # Record sample metadata for repeatable evaluation.
@@ -131,8 +152,10 @@ def save_eval_triplets(
                 "speaker": speaker,
                 "key": key,
                 "lsd": "" if lsd_values is None else lsd_values[batch_index],
+                "lsd_composite": "" if composite_lsd_values is None else composite_lsd_values[batch_index],
                 "lr_wav": str(lr_path),
                 "hr_wav": str(reference_path),
+                "target_wav": "" if target_wavs is None else str(target_path),
                 "pr_wav": str(degraded_path),
             }
         )
